@@ -6,6 +6,7 @@
   <title>Обучение гитарному мастерству</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Playfair+Display:ital,wght@0,600;0,700;1,600&display=swap" rel="stylesheet" />
@@ -332,9 +333,7 @@
     ];
 
     const PAYMENT_METHODS = [
-      { id: 'sbp',    name: 'СБП (перевод по номеру)', desc: 'Быстрый перевод без комиссии — преподаватель подтвердит статус', badge: '0% комиссии', icon: '⚡' },
-      { id: 'card',   name: 'Банковская карта',        desc: 'МИР, Visa, Mastercard (готово к подключению ЮKassa)',           badge: 'Карта',       icon: '💳' },
-      { id: 'wallet', name: 'ЮMoney / SberPay / T-Pay', desc: 'Оплата через кошелёк или приложение банка',                     badge: 'Pay',         icon: '🟣' }
+      { id: 'sbp', name: 'СБП (перевод по номеру)', desc: 'Переведите по номеру и нажмите «Я оплатил» — преподаватель подтвердит оплату', badge: '0% комиссии', icon: '⚡' }
     ];
 
     const BLOCK_META = {
@@ -485,7 +484,19 @@
       const b = document.getElementById('modal-backdrop');
       b.classList.remove('hidden'); b.classList.add('flex');
     }
+    let activeViewerBlobUrl = null;
+    let pdfViewerState = { pdfDoc: null, pageNum: 1, totalPages: 0, scale: 1.35, rendering: false };
+
+    function cleanupViewerResources() {
+      if (activeViewerBlobUrl) {
+        try { URL.revokeObjectURL(activeViewerBlobUrl); } catch (e) {}
+        activeViewerBlobUrl = null;
+      }
+      pdfViewerState = { pdfDoc: null, pageNum: 1, totalPages: 0, scale: 1.35, rendering: false };
+    }
+
     function closeModal() {
+      cleanupViewerResources();
       resetModalWidth();
       const b = document.getElementById('modal-backdrop');
       b.classList.add('hidden'); b.classList.remove('flex');
@@ -611,7 +622,7 @@
           .map(v => ({
             id: v.id,
             title: v.title,
-            duration: v.duration || '05:00',
+            duration: v.duration || '',
             tag: v.tag || 'Разбор',
             date: v.video_date,
             cover: v.cover || 'fingerstyle',
@@ -1272,18 +1283,198 @@
       showToast('Запись удалена');
     }
 
+    function detectFilePreviewKind(fileRec) {
+      const raw = ((fileRec.name || '') + ' ' + (fileRec.storagePath || '')).toLowerCase();
+      const t = (fileRec.type || '').toUpperCase();
+      if (t === 'PDF' || /\.pdf(\b|$)/.test(raw)) return 'pdf';
+      if (t === 'IMG' || /\.(png|jpe?g|webp|gif|svg|bmp)(\b|$)/.test(raw)) return 'image';
+      if (t === 'VIDEO' || /\.(mp4|webm|mov|m4v|ogg)(\b|$)/.test(raw)) return 'video';
+      return 'other';
+    }
+
+    async function renderPdfPage(num) {
+      const st = pdfViewerState;
+      if (!st.pdfDoc || st.rendering) return;
+      st.rendering = true;
+      try {
+        const page = await st.pdfDoc.getPage(num);
+        const canvas = document.getElementById('pdf-viewer-canvas');
+        if (!canvas) { st.rendering = false; return; }
+        const ctx = canvas.getContext('2d');
+        const viewport = page.getViewport({ scale: st.scale });
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.floor(viewport.width * dpr);
+        canvas.height = Math.floor(viewport.height * dpr);
+        canvas.style.width = `${Math.floor(viewport.width)}px`;
+        canvas.style.height = `${Math.floor(viewport.height)}px`;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        await page.render({ canvasContext: ctx, viewport }).promise;
+        st.pageNum = num;
+        const ind = document.getElementById('pdf-page-indicator');
+        if (ind) ind.textContent = `${st.pageNum} / ${st.totalPages}`;
+        const zEl = document.getElementById('pdf-zoom-indicator');
+        if (zEl) zEl.textContent = `${Math.round(st.scale * 100)}%`;
+      } catch (err) {
+        showToast('Ошибка отрисовки страницы PDF: ' + (err?.message || ''), 'error');
+      }
+      st.rendering = false;
+    }
+
+    function changePdfPage(delta) {
+      const st = pdfViewerState;
+      if (!st.pdfDoc || st.rendering) return;
+      const next = st.pageNum + delta;
+      if (next >= 1 && next <= st.totalPages) renderPdfPage(next);
+    }
+
+    function changePdfZoom(delta) {
+      const st = pdfViewerState;
+      if (!st.pdfDoc || st.rendering) return;
+      st.scale = Math.max(0.6, Math.min(2.6, Number((st.scale + delta).toFixed(2))));
+      renderPdfPage(st.pageNum);
+    }
+
     async function openStudentFile(fileId) {
       const st = state.students.find(s => s.files.some(f => f.id === fileId));
       const f = st?.files.find(x => x.id === fileId);
       if (!f) return;
-      if (f.externalUrl) {
+
+      if (f.externalUrl && !f.storagePath) {
+        const embed = getVideoEmbedUrl(f.externalUrl);
+        if (embed) {
+          cleanupViewerResources();
+          const modalEl = document.getElementById('modal-content');
+          modalEl.classList.remove('max-w-2xl'); modalEl.classList.add('max-w-5xl');
+          openModal(`
+            <div class="flex items-start justify-between gap-3 mb-4">
+              <div class="min-w-0">
+                <span class="text-[11px] font-bold uppercase tracking-wider text-mahogany-gold">Видео</span>
+                <h3 class="text-lg font-bold truncate mt-0.5">${escapeHtml(f.name)}</h3>
+              </div>
+              <button onclick="closeModal()" class="w-8 h-8 rounded-xl elevated-box flex items-center justify-center text-mahogany-muted hover:text-mahogany-text shrink-0">✕</button>
+            </div>
+            <div class="relative aspect-video rounded-2xl overflow-hidden border border-mahogany-border bg-black">
+              <iframe src="${embed}" class="w-full h-full border-0" allow="autoplay; encrypted-media; fullscreen" allowfullscreen></iframe>
+            </div>
+          `);
+          return;
+        }
         window.open(f.externalUrl, '_blank', 'noopener');
         return;
       }
-      if (f.storagePath) {
-        const { data, error } = await sb.storage.from('student-files').createSignedUrl(f.storagePath, 3600);
-        if (error || !data?.signedUrl) return showToast('Не удалось открыть файл: ' + (error?.message || ''), 'error');
-        window.open(data.signedUrl, '_blank', 'noopener');
+
+      if (!f.storagePath) return showToast('У файла отсутствует путь в хранилище', 'warning');
+
+      cleanupViewerResources();
+      const kind = detectFilePreviewKind(f);
+      const modalEl = document.getElementById('modal-content');
+      if (kind !== 'other') {
+        modalEl.classList.remove('max-w-2xl'); modalEl.classList.add('max-w-5xl');
+        openModal(`
+          <div class="flex items-center justify-between gap-3 mb-4">
+            <h3 class="text-base sm:text-lg font-bold truncate">${escapeHtml(f.name)}</h3>
+            <button onclick="closeModal()" class="w-8 h-8 rounded-xl elevated-box flex items-center justify-center text-mahogany-muted hover:text-mahogany-text shrink-0">✕</button>
+          </div>
+          <div class="py-16 text-center text-sm text-mahogany-muted">⏳ Загрузка файла...</div>
+        `);
+      }
+
+      const { data: blob, error } = await sb.storage.from('student-files').download(f.storagePath);
+      if (error || !blob) {
+        if (kind !== 'other') closeModal();
+        return showToast('Не удалось загрузить файл: ' + (error?.message || 'ошибка доступа'), 'error');
+      }
+
+      activeViewerBlobUrl = URL.createObjectURL(blob);
+
+      if (kind === 'other') {
+        const a = document.createElement('a');
+        a.href = activeViewerBlobUrl;
+        a.download = f.name || 'file';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => cleanupViewerResources(), 5000);
+        showToast(`Файл «${f.name}» скачивается`, 'success');
+        return;
+      }
+
+      const headerHtml = `
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div class="min-w-0 flex-1">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-mahogany-gold">${escapeHtml(f.type)}${f.size ? ` • ${escapeHtml(f.size)}` : ''}</span>
+            <h3 class="text-base sm:text-lg font-bold truncate mt-0.5">${escapeHtml(f.name)}</h3>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <a href="${activeViewerBlobUrl}" download="${escapeHtml(f.name)}" class="px-3.5 py-2 rounded-xl bg-gradient-to-r from-[#E5A54B] to-[#C67432] text-[#140F0C] text-xs font-bold">⬇ Скачать</a>
+            <button onclick="closeModal()" class="w-8 h-8 rounded-xl elevated-box flex items-center justify-center text-mahogany-muted hover:text-mahogany-text">✕</button>
+          </div>
+        </div>
+      `;
+
+      if (kind === 'image') {
+        openModal(`
+          ${headerHtml}
+          <div class="rounded-2xl bg-black/50 border border-mahogany-border p-3 flex items-center justify-center overflow-auto max-h-[76vh]">
+            <img src="${activeViewerBlobUrl}" alt="${escapeHtml(f.name)}" class="max-h-[72vh] max-w-full object-contain rounded-xl" />
+          </div>
+        `);
+        return;
+      }
+
+      if (kind === 'video') {
+        openModal(`
+          ${headerHtml}
+          <div class="rounded-2xl overflow-hidden border border-mahogany-border bg-black">
+            <video src="${activeViewerBlobUrl}" controls playsinline class="w-full max-h-[74vh] bg-black"></video>
+          </div>
+        `);
+        return;
+      }
+
+      if (kind === 'pdf') {
+        if (window.pdfjsLib) {
+          openModal(`
+            ${headerHtml}
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-3 p-2.5 rounded-2xl elevated-box text-xs">
+              <div class="flex items-center gap-1.5">
+                <button onclick="changePdfPage(-1)" class="px-3 py-1.5 rounded-xl glass-card hover:border-[#E5A54B] font-bold">← Пред.</button>
+                <span id="pdf-page-indicator" class="px-3 py-1 font-mono font-bold text-mahogany-gold">1 / …</span>
+                <button onclick="changePdfPage(1)" class="px-3 py-1.5 rounded-xl glass-card hover:border-[#E5A54B] font-bold">След. →</button>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <button onclick="changePdfZoom(-0.2)" class="w-8 h-8 rounded-xl glass-card hover:border-[#E5A54B] font-bold">−</button>
+                <span id="pdf-zoom-indicator" class="px-2 font-mono font-bold">135%</span>
+                <button onclick="changePdfZoom(0.2)" class="w-8 h-8 rounded-xl glass-card hover:border-[#E5A54B] font-bold">+</button>
+              </div>
+            </div>
+            <div class="overflow-auto max-h-[70vh] rounded-2xl bg-[#140F0C] border border-mahogany-border p-3 flex justify-center">
+              <canvas id="pdf-viewer-canvas" class="rounded-lg shadow-xl bg-white"></canvas>
+            </div>
+          `);
+          try {
+            window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+            const buf = await blob.arrayBuffer();
+            const pdfDoc = await window.pdfjsLib.getDocument({ data: buf }).promise;
+            pdfViewerState = { pdfDoc, pageNum: 1, totalPages: pdfDoc.numPages, scale: window.innerWidth < 640 ? 1.0 : 1.35, rendering: false };
+            await renderPdfPage(1);
+          } catch (err) {
+            // Fallback to native iframe if PDF.js fails
+            openModal(`
+              ${headerHtml}
+              <div class="rounded-2xl overflow-hidden border border-mahogany-border h-[74vh] bg-white">
+                <iframe src="${activeViewerBlobUrl}" class="w-full h-full border-0"></iframe>
+              </div>
+            `);
+          }
+        } else {
+          openModal(`
+            ${headerHtml}
+            <div class="rounded-2xl overflow-hidden border border-mahogany-border h-[74vh] bg-white">
+              <iframe src="${activeViewerBlobUrl}" class="w-full h-full border-0"></iframe>
+            </div>
+          `);
+        }
       }
     }
 
@@ -1304,17 +1495,27 @@
       showToast('Видео удалено');
     }
 
-    function getPaymentMethodLabel(id) { return { sbp: 'СБП', card: 'Карта', wallet: 'ЮMoney / Pay' }[id] || ''; }
-    function getStatusText(st) { return { paid: 'Оплачено ✓', pending: 'Ждёт предоплату', charged: 'Списано (<24ч)', completed: 'Проведено' }[st] || st; }
+    function getPaymentMethodLabel(id) { return { sbp: 'СБП' }[id] || ''; }
+    function getStatusText(st) {
+      return {
+        paid: 'Оплачено ✓',
+        confirming: 'Подтверждение оплаты...',
+        pending: 'Ждёт предоплату',
+        charged: 'Списано (<24ч)',
+        completed: 'Проведено'
+      }[st] || st;
+    }
     function getStatusBadge(st, method = null) {
       const map = {
         paid: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/25',
+        confirming: 'bg-sky-500/15 text-sky-300 border-sky-400/40',
         pending: 'bg-amber-500/15 text-[#E5A54B] border-amber-500/30',
         charged: 'bg-rose-500/15 text-rose-400 border-rose-500/30',
         completed: 'bg-stone-500/15 text-mahogany-muted border-stone-500/25'
       };
-      const mLabel = st === 'paid' && method ? ` • ${getPaymentMethodLabel(method)}` : '';
-      return `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${map[st] || map.pending}">${getStatusText(st)}${mLabel}</span>`;
+      const dot = st === 'confirming' ? '<span class="w-2 h-2 rounded-full bg-sky-400 animate-pulse"></span>' : '';
+      const mLabel = (st === 'paid' || st === 'confirming') && method ? ` • ${getPaymentMethodLabel(method)}` : '';
+      return `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${map[st] || map.pending}">${dot}${getStatusText(st)}${mLabel}</span>`;
     }
 
     // =========================================================================
@@ -1354,13 +1555,13 @@
       const ids = paymentCheckoutState.selectedSchIds;
       const { error } = await sb
         .from('schedule')
-        .update({ status: 'paid', payment_method: paymentCheckoutState.method, paid_at: new Date().toISOString() })
+        .update({ status: 'confirming', payment_method: 'sbp', paid_at: new Date().toISOString() })
         .in('id', ids);
 
-      if (error) return showToast('Ошибка оплаты: ' + error.message, 'error');
+      if (error) return showToast('Ошибка отправки статуса оплаты: ' + error.message, 'error');
       closeModal();
       await loadAllData();
-      showToast(`Отмечена оплата (${ids.length} ур., ${getPaymentMethodLabel(paymentCheckoutState.method)})!`, 'success');
+      showToast('Статус «Подтверждение оплаты...» отправлен преподавателю!', 'success');
     }
 
     function renderPaymentModal() {
@@ -1374,9 +1575,9 @@
       openModal(`
         <div class="flex items-start justify-between gap-3 mb-4">
           <div class="flex items-center gap-3">
-            <div class="w-11 h-11 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center text-xl shadow-lg">💳</div>
+            <div class="w-11 h-11 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center text-xl shadow-lg">⚡</div>
             <div>
-              <span class="text-[10px] font-bold uppercase tracking-wider text-emerald-400">Предварительная оплата</span>
+              <span class="text-[10px] font-bold uppercase tracking-wider text-emerald-400">Оплата по СБП</span>
               <h3 class="text-lg font-bold">Оплатить занятия заранее</h3>
             </div>
           </div>
@@ -1408,37 +1609,23 @@
           </div>
         </div>
 
-        <div class="elevated-box rounded-2xl p-4 space-y-2.5 mb-4">
-          <div class="text-xs font-bold uppercase tracking-wider text-mahogany-gold">2. Способ оплаты</div>
-          <div class="space-y-2">
-            ${PAYMENT_METHODS.map(pm => {
-              const active = paymentCheckoutState.method === pm.id;
-              return `
-                <button type="button" onclick="selectPaymentMethod('${pm.id}')"
-                  class="w-full p-3 rounded-xl flex items-center justify-between gap-3 text-left transition-all border ${active ? 'bg-[#E5A54B]/15 border-[#E5A54B]' : 'glass-card border-transparent hover:border-mahogany-border'}">
-                  <div class="flex items-center gap-3 min-w-0">
-                    <span class="w-9 h-9 rounded-xl elevated-box flex items-center justify-center text-lg shrink-0">${pm.icon}</span>
-                    <div class="min-w-0">
-                      <div class="text-xs sm:text-sm font-bold flex items-center gap-2 flex-wrap">
-                        <span>${pm.name}</span>
-                        <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/15 text-mahogany-gold">${pm.badge}</span>
-                      </div>
-                      <div class="text-[11px] text-mahogany-muted mt-0.5">${pm.desc}</div>
-                    </div>
-                  </div>
-                  <span class="w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${active ? 'border-[#E5A54B]' : 'border-mahogany-muted/50'}">
-                    ${active ? '<span class="w-2 h-2 rounded-full bg-[#E5A54B]"></span>' : ''}
-                  </span>
-                </button>
-              `;
-            }).join('')}
+        <div class="elevated-box rounded-2xl p-4 space-y-3 mb-4">
+          <div class="flex items-center justify-between gap-2">
+            <div class="text-xs font-bold uppercase tracking-wider text-mahogany-gold">2. Перевод по СБП</div>
+            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-400">0% комиссии</span>
           </div>
           ${sbp ? `
-            <div class="mt-2 p-3 rounded-xl glass-card flex items-center justify-between gap-2 text-xs">
-              <div><span class="text-mahogany-muted">Реквизиты СБП:</span> <strong class="font-mono text-mahogany-gold">${escapeHtml(sbp)}</strong></div>
-              <button type="button" onclick="copyTextToClipboard('${escapeHtml(sbp)}', 'Реквизиты скопированы!')" class="px-2.5 py-1 rounded-lg elevated-box hover:border-[#E5A54B] font-semibold">Копировать</button>
+            <div class="p-3.5 rounded-xl glass-card flex items-center justify-between gap-3">
+              <div class="min-w-0">
+                <div class="text-[11px] text-mahogany-muted">Номер для перевода (${escapeHtml(state.teacherSettings.name || 'Преподаватель')})</div>
+                <div class="font-mono text-base sm:text-lg font-extrabold text-mahogany-gold mt-0.5 truncate">${escapeHtml(sbp)}</div>
+              </div>
+              <button type="button" onclick="copyTextToClipboard('${escapeHtml(sbp)}', 'Номер СБП скопирован!')" class="px-3.5 py-2 rounded-xl elevated-box hover:border-[#E5A54B] text-xs font-bold shrink-0">📋 Копировать</button>
             </div>
           ` : ''}
+          <p class="text-[11px] text-mahogany-muted leading-relaxed">
+            Переведите <strong class="text-mahogany-text">${total.toLocaleString('ru-RU')} ₽</strong> по номеру выше и нажмите кнопку «Оплатил». Появится статус <strong class="text-sky-300">«Подтверждение оплаты...»</strong>, пока преподаватель не проверит поступление.
+          </p>
         </div>
 
         <div class="glass-card rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1448,7 +1635,7 @@
           </div>
           <button onclick="confirmAdvancePayment()"
             class="px-6 py-3 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:brightness-110 text-white font-bold text-sm shadow-lg shadow-emerald-900/30 transition-all shrink-0">
-            ✓ Я оплатил ${total.toLocaleString('ru-RU')} ₽
+            ✓ Оплатил ${total.toLocaleString('ru-RU')} ₽
           </button>
         </div>
       `);
@@ -1870,17 +2057,29 @@
       showToast('Занятие добавлено', 'success');
     }
 
+    function autoDetectFileType(input) {
+      const f = input.files?.[0];
+      const sel = document.getElementById('m-f-type');
+      if (!f || !sel) return;
+      const n = f.name.toLowerCase();
+      if (n.endsWith('.pdf')) sel.value = 'PDF';
+      else if (/\.(gp3|gp4|gp5|gpx|gp)$/.test(n)) sel.value = 'GP5';
+      else if (/\.(png|jpe?g|webp|gif|svg|bmp)$/.test(n)) sel.value = 'IMG';
+      else if (/\.(mp4|webm|mov|m4v|ogg)$/.test(n)) sel.value = 'VIDEO';
+    }
+
     function openAddFileModal(stId) {
       openModal(`
         <h3 class="text-lg font-bold mb-4">Загрузить файл ученику</h3>
         <form onsubmit="submitAddFile(event, '${stId}')" class="space-y-3.5">
-          <input type="file" id="m-f-file" class="w-full px-3 py-2.5 rounded-xl field-editable text-xs" />
+          <input type="file" id="m-f-file" onchange="autoDetectFileType(this)" class="w-full px-3 py-2.5 rounded-xl field-editable text-xs" />
           <input id="m-f-name" placeholder="Название (необязательно — возьмётся из файла)" class="w-full px-3.5 py-2.5 rounded-xl field-editable text-sm" />
           <input id="m-f-url" type="url" placeholder="Или внешняя ссылка (Яндекс.Диск / Google Drive)" class="w-full px-3.5 py-2.5 rounded-xl field-editable text-sm" />
           <select id="m-f-type" class="w-full px-3.5 py-2.5 rounded-xl field-editable text-sm">
             <option value="PDF">PDF (Табы / Ноты)</option>
             <option value="GP5">GP5 (Guitar Pro)</option>
             <option value="IMG">IMG (Схемы / Фото)</option>
+            <option value="VIDEO">VIDEO (MP4 / WebM)</option>
           </select>
           <div class="flex justify-end gap-2 pt-2">
             <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl elevated-box text-sm">Отмена</button>
@@ -1942,15 +2141,12 @@
         <form onsubmit="submitAddVideo(event, '${stId}')" class="space-y-3.5">
           <input required id="m-v-title" placeholder="Название видеоразбора" class="w-full px-3.5 py-2.5 rounded-xl field-editable text-sm" />
           <input required id="m-v-url" type="url" placeholder="Ссылка (YouTube, Rutube или VK Видео)" class="w-full px-3.5 py-2.5 rounded-xl field-editable text-sm" />
-          <div class="grid grid-cols-2 gap-3">
-            <select id="m-v-cover" class="px-3 py-2.5 rounded-xl field-editable text-sm">
-              <option value="fingerstyle">Фингерстайл</option>
-              <option value="bluesRock">Блюз-рок</option>
-              <option value="chords">Аккорды и бой</option>
-              <option value="technique">Техника</option>
-            </select>
-            <input id="m-v-dur" value="05:00" placeholder="Длительность" class="px-3 py-2.5 rounded-xl field-editable text-sm" />
-          </div>
+          <select id="m-v-cover" class="w-full px-3.5 py-2.5 rounded-xl field-editable text-sm">
+            <option value="fingerstyle">Фингерстайл</option>
+            <option value="bluesRock">Блюз-рок</option>
+            <option value="chords">Аккорды и бой</option>
+            <option value="technique">Техника</option>
+          </select>
           <div class="flex justify-end gap-2 pt-2">
             <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl elevated-box text-sm">Отмена</button>
             <button type="submit" class="px-4 py-2 rounded-xl bg-gradient-to-r from-[#E5A54B] to-[#C67432] text-[#140F0C] font-bold text-sm">Добавить</button>
@@ -1966,7 +2162,7 @@
         student_id: stId,
         title: document.getElementById('m-v-title').value.trim(),
         video_url: document.getElementById('m-v-url').value.trim(),
-        duration: document.getElementById('m-v-dur').value.trim() || '05:00',
+        duration: '',
         tag: COVER_THEMES[cover].label,
         video_date: getRelativeDateStr(0),
         cover,
@@ -1985,7 +2181,7 @@
       openModal(`
         <div class="flex items-start justify-between gap-3 mb-4">
           <div>
-            <span class="text-[11px] font-bold uppercase tracking-wider text-mahogany-gold">${escapeHtml(v.tag)} • ${escapeHtml(v.duration)}</span>
+            <span class="text-[11px] font-bold uppercase tracking-wider text-mahogany-gold">${escapeHtml(v.tag)}${v.duration ? ` • ${escapeHtml(v.duration)}` : ''}</span>
             <h3 class="text-lg font-bold mt-0.5">${escapeHtml(v.title)}</h3>
           </div>
           <button onclick="closeModal()" class="w-8 h-8 rounded-xl elevated-box flex items-center justify-center text-mahogany-muted hover:text-mahogany-text">✕</button>
@@ -2192,6 +2388,7 @@ const SUPABASE_ANON_KEY = 'ваш_публичный_ключ';</pre>
       const filtered = state.students.filter(s => s.name.toLowerCase().includes(state.searchQuery.toLowerCase()));
       const upcomingAll = state.students.flatMap(s => s.schedule.filter(x => !x.isPast).map(item => ({ s, item })));
       const pendingSum = upcomingAll.filter(x => x.item.status === 'pending').reduce((a, x) => a + x.s.price, 0);
+      const confirmingCount = upcomingAll.filter(x => x.item.status === 'confirming').length;
 
       const tabs = student ? [
         { id: 'lessons',  label: '📝 Уроки (Live)' },
@@ -2213,9 +2410,17 @@ const SUPABASE_ANON_KEY = 'ваш_публичный_ключ';</pre>
                   </div>
                   <span class="font-mono text-xs font-extrabold px-2 py-0.5 rounded-lg ${isGlobal ? 'bg-black/15' : 'elevated-box text-mahogany-gold'}">${upcomingAll.length}</span>
                 </div>
-                <div class="mt-3 pt-2.5 border-t ${isGlobal ? 'border-black/15' : 'border-mahogany-border'} flex items-center justify-between text-[11px]">
-                  <span class="${isGlobal ? 'text-[#140F0C]/80' : 'text-mahogany-muted'}">Ждут предоплату:</span>
-                  <span class="font-mono font-bold ${isGlobal ? '' : 'text-mahogany-gold'}">${pendingSum.toLocaleString('ru-RU')} ₽</span>
+                <div class="mt-3 pt-2.5 border-t ${isGlobal ? 'border-black/15' : 'border-mahogany-border'} space-y-1 text-[11px]">
+                  <div class="flex items-center justify-between">
+                    <span class="${isGlobal ? 'text-[#140F0C]/80' : 'text-mahogany-muted'}">Ждут предоплату:</span>
+                    <span class="font-mono font-bold ${isGlobal ? '' : 'text-mahogany-gold'}">${pendingSum.toLocaleString('ru-RU')} ₽</span>
+                  </div>
+                  ${confirmingCount > 0 ? `
+                    <div class="flex items-center justify-between">
+                      <span class="${isGlobal ? 'text-[#140F0C] font-bold' : 'text-sky-300 font-bold'}">⏳ Подтвердить оплату:</span>
+                      <span class="font-mono font-extrabold ${isGlobal ? '' : 'text-sky-300'}">${confirmingCount}</span>
+                    </div>
+                  ` : ''}
                 </div>
               `}
             </button>
@@ -2232,7 +2437,7 @@ const SUPABASE_ANON_KEY = 'ваш_публичный_ключ';</pre>
                 ${filtered.length ? filtered.map(st => {
                   const sel = !isGlobal && student && st.id === student.id;
                   const next = getUpcomingLesson(st);
-                  const dot = !next ? 'bg-stone-500' : next.status === 'paid' ? 'bg-emerald-400' : 'bg-[#E5A54B]';
+                  const dot = !next ? 'bg-stone-500' : next.status === 'paid' ? 'bg-emerald-400' : next.status === 'confirming' ? 'bg-sky-400 animate-pulse' : 'bg-[#E5A54B]';
                   return `
                     <button onclick="state.selectedStudentId='${st.id}'; if(state.adminTab==='globalSchedule') state.adminTab='lessons'; render();"
                       class="shrink-0 ${collapsed ? 'lg:w-12 lg:h-12 lg:mx-auto lg:justify-center p-1.5' : 'w-auto lg:w-full p-2.5'} rounded-2xl flex items-center gap-3 text-left transition-all border ${sel ? 'bg-[#E5A54B]/15 border-[#E5A54B]/45' : 'border-transparent hover:bg-mahogany-elevated'}">
@@ -2553,7 +2758,7 @@ const SUPABASE_ANON_KEY = 'ваш_публичный_ключ';</pre>
     }
 
     function renderFilesSection(student, isAdmin) {
-      const filters = ['ALL', 'PDF', 'GP5', 'IMG'];
+      const filters = ['ALL', 'PDF', 'GP5', 'IMG', 'VIDEO'];
       const list = student.files.filter(f => state.fileFilter === 'ALL' || f.type === state.fileFilter);
       return `
         <div class="space-y-4">
@@ -2597,7 +2802,7 @@ const SUPABASE_ANON_KEY = 'ваш_публичный_ключ';</pre>
                       <div class="w-12 h-12 rounded-full bg-gradient-to-br from-[#E5A54B] to-[#C67432] text-[#140F0C] flex items-center justify-center pl-1 text-lg shadow-xl">▶</div>
                     </div>
                     <span class="absolute top-3 left-3 px-2.5 py-0.5 rounded-full bg-black/60 text-[10px] font-bold text-[#E5A54B]">${escapeHtml(v.tag)}</span>
-                    <span class="absolute bottom-3 right-3 px-2 py-0.5 rounded-md bg-black/70 font-mono text-[11px] text-white">${escapeHtml(v.duration)}</span>
+                    ${v.duration ? `<span class="absolute bottom-3 right-3 px-2 py-0.5 rounded-md bg-black/70 font-mono text-[11px] text-white">${escapeHtml(v.duration)}</span>` : ''}
                   </div>
                   <div class="p-4 flex items-start justify-between gap-2">
                     <div onclick="openVideoModal('${student.id}', '${v.id}')" class="cursor-pointer min-w-0">
@@ -2661,9 +2866,13 @@ const SUPABASE_ANON_KEY = 'ваш_публичный_ключ';</pre>
                     ${!item.isPast ? `<button onclick="openInGoogleCalendar('${student.id}', '${item.id}', '${isAdmin ? 'admin' : 'student'}')" class="px-3 py-1.5 rounded-xl elevated-box text-xs font-semibold text-blue-300">📅 В Google</button>` : ''}
                     ${!isAdmin && !item.isPast && item.status === 'pending' ? `<button onclick="openPaymentModal('${student.id}', '${item.id}')" class="px-3.5 py-1.5 rounded-xl bg-emerald-500 text-white text-xs font-bold">💳 Оплатить</button>` : ''}
                     ${isAdmin ? `
+                      ${item.status === 'confirming' ? `
+                        <button onclick="updateScheduleStatus('${student.id}', '${item.id}', 'paid')" class="px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-bold shadow-md">✓ Подтвердить оплату</button>
+                      ` : ''}
                       <select onchange="updateScheduleStatus('${student.id}', '${item.id}', this.value)" class="px-3 py-1.5 rounded-xl field-editable text-xs font-semibold">
                         <option value="paid" ${item.status === 'paid' ? 'selected' : ''}>✅ Оплачено</option>
-                        <option value="pending" ${item.status === 'pending' ? 'selected' : ''}>⏳ Ждёт предоплату</option>
+                        <option value="confirming" ${item.status === 'confirming' ? 'selected' : ''}>⏳ Подтверждение оплаты...</option>
+                        <option value="pending" ${item.status === 'pending' ? 'selected' : ''}>🕒 Ждёт предоплату</option>
                         <option value="charged" ${item.status === 'charged' ? 'selected' : ''}>❌ Списано (&lt;24ч)</option>
                         <option value="completed" ${item.status === 'completed' ? 'selected' : ''}>🎸 Проведено</option>
                       </select>
@@ -2680,6 +2889,7 @@ const SUPABASE_ANON_KEY = 'ваш_публичный_ключ';</pre>
       const all = state.students.flatMap(st => st.schedule.filter(x => !x.isPast).map(item => ({ st, item })))
         .sort((a, b) => (a.item.date + a.item.time).localeCompare(b.item.date + b.item.time));
       const paidCount = all.filter(x => x.item.status === 'paid').length;
+      const confirmingCount = all.filter(x => x.item.status === 'confirming').length;
       const pendingSum = all.filter(x => x.item.status === 'pending').reduce((acc, x) => acc + x.st.price, 0);
 
       return `
@@ -2687,7 +2897,7 @@ const SUPABASE_ANON_KEY = 'ваш_публичный_ключ';</pre>
           <div class="glass-card rounded-3xl p-5 flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 class="font-serif text-2xl font-bold">Общая сводка занятий</h2>
-              <p class="text-xs text-mahogany-muted mt-0.5">Запланировано: <strong>${all.length}</strong> • Оплачено: <strong class="text-emerald-400">${paidCount}</strong> • Ждут предоплату: <strong class="text-mahogany-gold">${pendingSum.toLocaleString('ru-RU')} ₽</strong></p>
+              <p class="text-xs text-mahogany-muted mt-0.5">Запланировано: <strong>${all.length}</strong> • Оплачено: <strong class="text-emerald-400">${paidCount}</strong>${confirmingCount ? ` • На подтверждении: <strong class="text-sky-300">${confirmingCount}</strong>` : ''} • Ждут предоплату: <strong class="text-mahogany-gold">${pendingSum.toLocaleString('ru-RU')} ₽</strong></p>
             </div>
             <div class="flex flex-wrap gap-2">
               <button onclick="openFreeSlotsModal(true)" class="px-4 py-2 rounded-xl bg-emerald-500 text-white text-xs font-bold">👁️ Показать окна ученику</button>
@@ -2710,7 +2920,10 @@ const SUPABASE_ANON_KEY = 'ваш_публичный_ключ';</pre>
                     </div>
                   </div>
                   <div class="flex flex-wrap gap-2">
-                    <button onclick="updateScheduleStatus('${st.id}', '${item.id}', '${item.status === 'paid' ? 'pending' : 'paid'}')" class="px-3 py-1.5 rounded-xl elevated-box text-xs font-semibold">${item.status === 'paid' ? '↺ Снять' : '✓ Оплачено'}</button>
+                    ${item.status === 'confirming'
+                      ? `<button onclick="updateScheduleStatus('${st.id}', '${item.id}', 'paid')" class="px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-bold shadow-md">✓ Подтвердить оплату</button>
+                         <button onclick="updateScheduleStatus('${st.id}', '${item.id}', 'pending')" class="px-2.5 py-1.5 rounded-xl elevated-box text-rose-300 text-xs font-semibold" title="Вернуть в ожидание">✕</button>`
+                      : `<button onclick="updateScheduleStatus('${st.id}', '${item.id}', '${item.status === 'paid' ? 'pending' : 'paid'}')" class="px-3 py-1.5 rounded-xl elevated-box text-xs font-semibold">${item.status === 'paid' ? '↺ Снять' : '✓ Оплачено'}</button>`}
                     ${lnk
                       ? `<button onclick="openLessonInLessonsTab('${st.id}', '${lnk.id}')" class="px-3 py-1.5 rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-xs font-bold">▶ Открыть урок</button>`
                       : `<button onclick="createLessonFromSchedule('${st.id}', '${item.id}')" class="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#E5A54B] to-[#C67432] text-[#140F0C] text-xs font-bold">📝 Создать урок</button>`}
